@@ -45,7 +45,7 @@ def render(frame, model, tracker, now, writing_model=None):
     pose_states = None
     signal, legend = "wrist", "0 still   1 moving"
     if writing_model is not None:
-        pose_states = [writing_model.predict_joints(j, s) for j, s in zip(points, scores)]
+        pose_states = [writing_model.predict_arms(j, s) for j, s in zip(points, scores)]
         signal, legend = "writing", "0 no writing detected   1 possible writing"
     states = tracker.update(boxes, points, scores, now, pose_states=pose_states)
     display = frame.copy()

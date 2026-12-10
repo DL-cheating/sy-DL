@@ -116,7 +116,8 @@ class PersonTrack:
         for wrist in self.wrists:
             wrist.clear()
 
-    def observe(self, now, points, scores, threshold, min_pixels=DEFAULT_MIN_PIXELS):
+    def observe(self, now, points, scores, threshold, min_pixels=DEFAULT_MIN_PIXELS,
+                *, arm_states=(1, 1)):
         # 어깨선 방향과 길이로 좌표계를 정해 몸의 평행이동과 화면 배율을 보정한다.
         shoulder = points[6] - points[5]
         width = np.linalg.norm(shoulder)
@@ -130,8 +131,14 @@ class PersonTrack:
                 if scores[joint] >= MIN_SCORE:
                     positions[side] = axes @ (points[joint] - center) / width
         limit = max(threshold, min_pixels / max(width, 1.0))
-        states = [history.observe(now, point, limit)
-                  for history, point in zip(self.wrists, positions)]
+        states = []
+        for history, point, pose_state in zip(self.wrists, positions, arm_states):
+            if pose_state == 1:
+                states.append(history.observe(now, point, limit))
+            else:
+                # 자세가 맞지 않거나 가려진 팔의 이전 움직임을 필기로 이어가지 않는다.
+                history.clear()
+                states.append(pose_state)
         if 1 in states:
             return 1
         return 0 if states == [0, 0] else None
@@ -147,7 +154,7 @@ class PeopleTracker:
         self.min_pixels = min_pixels
 
     def update(self, boxes, points, scores, now, *, pose_states=None):
-        """pose_states가 있으면 해당 자세가 연속해서 관찰되는 동안의 손목 이동만 평가한다."""
+        """pose_states가 있으면 각 팔의 필기 자세와 그 팔의 이동 기록을 함께 평가한다."""
         self.tracks = {i: t for i, t in self.tracks.items() if now - t.last_seen < TRACK_TIMEOUT_SEC}
         ids = list(self.tracks)
         matches = {}
@@ -174,12 +181,8 @@ class PeopleTracker:
                 ident = matches[j]
             track = self.tracks[ident]
             track.box, track.last_seen = box, now
-            pose_state = 1 if pose_states is None else pose_states[j]
-            if pose_state == 1:
-                state = track.observe(now, points[j], scores[j], self.movement, self.min_pixels)
-            else:
-                # 필기 자세를 취하기 전의 손 이동이 필기로 이어지지 않도록 한다.
-                track.clear_motion()
-                state = pose_state  # 0: 자세 불일치, None: 관절을 확인할 수 없음
+            arm_states = (1, 1) if pose_states is None else pose_states[j]
+            state = track.observe(now, points[j], scores[j], self.movement, self.min_pixels,
+                                  arm_states=arm_states)
             result.append((ident, state))
         return result

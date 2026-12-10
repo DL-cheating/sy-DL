@@ -14,12 +14,17 @@ BASE = Path(__file__).resolve().parent
 MODEL = BASE / "models" / "wrist" / "writing_pose.npz"
 PHOTOS = BASE / "sy-data" / "images" / "writing"
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+ARM_FIELDS = ([0, 1, 4, 5], [2, 3, 6, 7])
 
 
-def arm_features(joints, scores):
-    if np.min(scores[5:11]) < MIN_SCORE:
+def arm_features(joints, scores, side=None):
+    arm_joints = slice(7, 11) if side is None else [7 + side, 9 + side]
+    if not np.all(scores[5:7] >= MIN_SCORE) or not np.all(scores[arm_joints] >= MIN_SCORE):
         return None
     shoulders = joints[5:7]
+    arms = joints[arm_joints]
+    if not np.isfinite(shoulders).all() or not np.isfinite(arms).all():
+        return None
     across = shoulders[1] - shoulders[0]
     width = np.linalg.norm(across)
     if width < 16:
@@ -28,7 +33,7 @@ def arm_features(joints, scores):
     down = np.array([-across[1], across[0]])
     if down[1] < 0:
         down *= -1
-    arms = (joints[7:11] - shoulders.mean(axis=0)) / width
+    arms = (arms - shoulders.mean(axis=0)) / width
     return (arms @ np.stack([across, down], axis=1)).ravel()
 
 
@@ -37,6 +42,11 @@ class WritingPose:
         self.center, self.scale = center, scale
         self.support, self.dual = support, dual
         self.gamma, self.offset = float(gamma), float(offset)
+        self.arm_kernels = []
+        for fields in ARM_FIELDS:
+            arm = support[:, fields]
+            squared_distances = ((arm[:, None] - arm[None, :]) ** 2).sum(axis=2)
+            self.arm_kernels.append(np.exp(-self.gamma * squared_distances))
 
     def score(self, feature):
         normalized = (feature - self.center) / self.scale
@@ -46,6 +56,23 @@ class WritingPose:
     def predict_joints(self, joints, scores):
         feature = arm_features(joints, scores)
         return None if feature is None else int(self.score(feature) >= 0)
+
+    def predict_arms(self, joints, scores):
+        """왼팔과 오른팔을 각각 관찰하고 필기 자세 후보를 반환한다."""
+        predictions = []
+        for side, fields in enumerate(ARM_FIELDS):
+            feature = arm_features(joints, scores, side)
+            if feature is None:
+                predictions.append(None)
+                continue
+            normalized = (feature - self.center[fields]) / self.scale[fields]
+            distances = ((self.support[:, fields] - normalized) ** 2).sum(axis=1)
+            arm_weights = np.exp(-self.gamma * distances) * self.dual
+            # 반대 팔의 실시간 위치 대신 학습 모델에 저장된 반대 팔 자세를 대입한다.
+            # 여러 학습 자세에서도 일관되게 맞는지 확인한다.
+            scores_with_partners = self.arm_kernels[1 - side] @ arm_weights
+            predictions.append(int(np.quantile(scores_with_partners, 0.875) >= self.offset))
+        return tuple(predictions)
 
     @classmethod
     def load(cls):
@@ -72,7 +99,8 @@ class WritingPose:
 
     def save(self):
         with NamedTemporaryFile(dir=MODEL.parent, delete=False) as out:
-            np.savez(out, **vars(self))
+            np.savez(out, center=self.center, scale=self.scale, support=self.support,
+                     dual=self.dual, gamma=self.gamma, offset=self.offset)
         Path(out.name).replace(MODEL)
 
 
