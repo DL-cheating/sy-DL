@@ -1,0 +1,164 @@
+"""안경 유무 이미지 테스트. sy-model에서 python test_glasses.py 로 실행한다."""
+
+import argparse
+import csv
+from collections import Counter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import cv2
+import numpy as np
+
+
+BASE = Path(__file__).resolve().parent
+LABELS = {"glasses_off": 0, "glasses_on": 1}
+IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+FIELDS = (
+    "image", "expected_glasses", "predicted_glasses", "glasses_score", "status",
+    "correct", "registered_glasses", "registration_mismatch", "weighted_mismatch",
+)
+
+
+class GlassesPredictor:
+    def __init__(self, models_dir):
+        # 버퍼로 열면 Windows의 한글 경로에서도 모델을 읽을 수 있다.
+        yunet = np.fromfile(models_dir / "face_detection_yunet_2023mar.onnx", np.uint8)
+        self.detector = cv2.FaceDetectorYN.create(
+            "onnx", yunet, np.empty(0, np.uint8), (320, 320), score_threshold=0.85
+        )
+        weights = np.fromfile(models_dir / "face_attrib_net.onnx", np.uint8)
+        self.classifier = cv2.dnn.readNetFromONNX(weights)
+        self.params = cv2.dnn.Image2BlobParams()
+        self.params.size = (128, 128)
+        self.params.swapRB = True
+        self.params.scalefactor = (1 / 255,) * 4
+        self.params.paddingmode = cv2.dnn.DNN_PMODE_LETTERBOX
+
+    def detect_faces(self, image, max_side=960):
+        """원본 영상 좌표계에서 유효한 얼굴 영역 (left, top, right, bottom)을 반환한다."""
+        height, width = image.shape[:2]
+        # 고해상도 사진은 얼굴 검출만 축소본에서 수행하고 분류에는 원본을 쓴다.
+        scale = min(1.0, max_side / max(width, height))
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        preview = cv2.resize(image, size, interpolation=cv2.INTER_AREA) if scale < 1 else image
+        self.detector.setInputSize(size)
+        _, faces = self.detector.detect(preview)
+        boxes = []
+        if faces is not None:
+            for x, y, w, h in faces[:, :4]:
+                left = max(0, round(x * width / size[0]))
+                top = max(0, round(y * height / size[1]))
+                right = min(width, round((x + w) * width / size[0]))
+                bottom = min(height, round((y + h) * height / size[1]))
+                if left < right and top < bottom:
+                    boxes.append((left, top, right, bottom))
+        return boxes
+
+    def predict_face(self, image, box):
+        left, top, right, bottom = box
+        face = image[top:bottom, left:right]
+        self.classifier.setInput(cv2.dnn.blobFromImageWithParams(face, self.params))
+        # FaceAttribNet 출력 순서: 왼쪽 눈, 오른쪽 눈, 일반 안경, 마스크, 선글라스.
+        attributes = self.classifier.forward().ravel()
+        score = float(max(attributes[2], attributes[4]))
+        return int(score >= 0.5), score
+
+    def predict(self, image):
+        # 폴더에 붙은 정답은 사진당 하나이므로 단일 얼굴 사진만 정답과 대조한다.
+        boxes = self.detect_faces(image)
+        if not boxes:
+            return None, None, "no_face"
+        if len(boxes) > 1:
+            return None, None, "multiple_faces"
+        prediction, score = self.predict_face(image, boxes[0])
+        return prediction, score, "ok"
+
+
+def read_image(path):
+    try:
+        data = np.fromfile(path, np.uint8)
+        return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    except (OSError, cv2.error):
+        return None
+
+
+def image_result(path, root, predictor, registered):
+    image = read_image(path)
+    if image is None:
+        prediction, score, status = None, None, "unreadable"
+    else:
+        prediction, score, status = predictor.predict(image)
+    expected = next((LABELS[p.name] for p in path.parents if p.name in LABELS), None)
+    correct = int(prediction == expected) if None not in (prediction, expected) else None
+    mismatch = int(prediction != registered) if None not in (prediction, registered) else None
+    return {
+        "image": path.relative_to(root).as_posix(),
+        "expected_glasses": expected,
+        "predicted_glasses": prediction,
+        "glasses_score": round(score, 6) if score is not None else None,
+        "status": status,
+        "correct": correct,
+        "registered_glasses": registered,
+        "registration_mismatch": mismatch,
+        "weighted_mismatch": 10 * mismatch if mismatch is not None else None,
+    }
+
+
+def run(args):
+    source = args.input.resolve()
+    if source.is_dir():
+        root = source
+        paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_TYPES)
+    elif source.is_file() and source.suffix.lower() in IMAGE_TYPES:
+        root, paths = source.parent, [source]
+    else:
+        raise ValueError(f"사진 폴더 또는 이미지 파일 경로를 확인하세요: {source}")
+    if not paths:
+        raise ValueError(f"처리할 이미지가 없습니다: {source}")
+    output = args.output.resolve()
+    if output.suffix.lower() != ".csv":
+        raise ValueError("--output에는 .csv 파일을 지정하세요.")
+
+    predictor = GlassesPredictor(BASE / "models")
+    counts, confusion = Counter(), Counter()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = NamedTemporaryFile(
+        dir=output.parent, mode="w", encoding="utf-8-sig", newline="", delete=False
+    )
+    temporary = Path(report.name)
+    try:
+        with report as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            for path in paths:
+                row = image_result(path, root, predictor, args.registered)
+                writer.writerow(row)
+                counts[row["status"]] += 1
+                if row["correct"] is not None:
+                    confusion[row["expected_glasses"], row["predicted_glasses"]] += 1
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    print(f"전체 {len(paths)}장 | 판정 {counts['ok']}장 | 보류 {len(paths) - counts['ok']}장")
+    print(f"얼굴 없음 {counts['no_face']} | 여러 얼굴 {counts['multiple_faces']} | 읽기 실패 {counts['unreadable']}")
+    if confusion:
+        correct = confusion[0, 0] + confusion[1, 1]
+        total = sum(confusion.values())
+        print(f"정답이 있고 판정한 사진의 정확도 {correct}/{total} ({correct / total:.1%})")
+        print(f"미착용을 착용으로 {confusion[0, 1]}장 | 착용을 미착용으로 {confusion[1, 0]}장")
+    print(f"CSV 저장 위치: {output}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, default=BASE / "sy-data" / "images",
+                        help="사진 폴더(하위 폴더 포함) 또는 사진 한 장")
+    parser.add_argument("--output", type=Path, default=BASE / "results" / "glasses_predictions.csv",
+                        help="결과 CSV 경로")
+    parser.add_argument("--registered", type=int, choices=(0, 1),
+                        help="입력 사진이 한 사람의 것일 때 지정할 사전 등록값(0 미착용, 1 착용)")
+    try:
+        run(parser.parse_args())
+    except (OSError, ValueError, cv2.error) as error:
+        parser.exit(1, f"테스트 실패: {error}\n")
