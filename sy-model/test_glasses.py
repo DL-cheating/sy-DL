@@ -13,6 +13,8 @@ import numpy as np
 BASE = Path(__file__).resolve().parent
 LABELS = {"glasses_off": 0, "glasses_on": 1}
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+HEAD_FILE = "glasses_head.npz"
+FEATURE_LAYERS = ("onnx_node!/Flatten_2", "onnx_node!/Flatten_4", "probability")
 FIELDS = (
     "image", "expected_glasses", "predicted_glasses", "glasses_score", "status",
     "correct", "registered_glasses", "registration_mismatch", "weighted_mismatch",
@@ -20,7 +22,7 @@ FIELDS = (
 
 
 class GlassesPredictor:
-    def __init__(self, models_dir):
+    def __init__(self, models_dir, use_head=True):
         # 버퍼로 열면 Windows의 한글 경로에서도 모델을 읽을 수 있다.
         yunet = np.fromfile(models_dir / "face_detection_yunet_2023mar.onnx", np.uint8)
         self.detector = cv2.FaceDetectorYN.create(
@@ -33,8 +35,12 @@ class GlassesPredictor:
         self.params.swapRB = True
         self.params.scalefactor = (1 / 255,) * 4
         self.params.paddingmode = cv2.dnn.DNN_PMODE_LETTERBOX
+        self.head = None
+        if use_head and (models_dir / HEAD_FILE).is_file():
+            with np.load(models_dir / HEAD_FILE, allow_pickle=False) as model:
+                self.head = (model["weights"], float(model["bias"]))
 
-    def detect_faces(self, image, max_side=960):
+    def detect_faces(self, image, max_side=960, retry=True):
         """원본 영상 좌표계에서 유효한 얼굴 영역 (left, top, right, bottom)을 반환한다."""
         height, width = image.shape[:2]
         # 고해상도 사진은 얼굴 검출만 축소본에서 수행하고 분류에는 원본을 쓴다.
@@ -52,15 +58,28 @@ class GlassesPredictor:
                 bottom = min(height, round((y + h) * height / size[1]))
                 if left < right and top < bottom:
                     boxes.append((left, top, right, bottom))
+        # 화면을 거의 채운 얼굴은 더 작은 입력에서 YuNet이 검출하기도 한다.
+        if not boxes and retry and max(size) > 320:
+            return self.detect_faces(image, max_side=320, retry=False)
         return boxes
+
+    def face_features(self, face):
+        """일반 안경·선글라스 특징 256개와 원본 모델의 로그 오즈를 추출한다."""
+        self.classifier.setInput(cv2.dnn.blobFromImageWithParams(face, self.params))
+        glasses, sunglasses, attrs = self.classifier.forward(FEATURE_LAYERS)
+        base_score = float(max(attrs.flat[2], attrs.flat[4]))
+        p = np.clip(base_score, 1e-6, 1 - 1e-6)
+        features = np.concatenate((glasses.ravel(), sunglasses.ravel(), [np.log(p / (1 - p))]))
+        return features, base_score
 
     def predict_face(self, image, box):
         left, top, right, bottom = box
         face = image[top:bottom, left:right]
-        self.classifier.setInput(cv2.dnn.blobFromImageWithParams(face, self.params))
-        # FaceAttribNet 출력 순서: 왼쪽 눈, 오른쪽 눈, 일반 안경, 마스크, 선글라스.
-        attributes = self.classifier.forward().ravel()
-        score = float(max(attributes[2], attributes[4]))
+        features, score = self.face_features(face)
+        if self.head is not None:
+            weights, bias = self.head
+            logit = np.clip(features @ weights + bias, -60, 60)
+            score = float(1 / (1 + np.exp(-logit)))
         return int(score >= 0.5), score
 
     def predict(self, image):
