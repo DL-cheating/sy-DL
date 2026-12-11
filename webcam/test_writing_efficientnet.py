@@ -1,35 +1,39 @@
 """웹캠에서 최대 6명의 필기를 판정하고 카메라 원본을 녹화한다."""
 
 import argparse
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
+from time import monotonic
 
 import cv2
+import numpy as np
 from PIL import Image
 import torch
 
 from camera_recorder import RecordingCamera
+from live_preview import LiveLabels
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / "sy-model"
 sys.path.insert(0, str(MODEL_DIR))
 
 from train_writing_images import OUTPUT_DIR, build_backbone, build_image_transform, extract_embeddings, score_writing
-from wrist_motion import BodyPose, PeopleTracker, WINDOW_SEC
-from writing_feedback import WritingFeatures
-from writing_live_fusion import BUNDLE_NAME, DECISION_THRESHOLD, POSE_FILES, load_bundle
+from wrist_motion import BodyPose, PeopleTracker
+from writing_hands import (
+    GripHistory, GripModel, HAND_MODEL_FILENAME, HAND_POINTS, HAND_STARTS, KEYPOINT_CONFIDENCE,
+    grip_features, hand_crop, writing_position,
+)
+from writing_live_fusion import BUNDLE_NAME, POSE_FILES
 
 WINDOW = "Writing Test (0 / 1)"
 MODEL_NAME = "efficientnet_b0"
-CAMERA_SAMPLE_INTERVAL = 1 / 8
-MAX_HISTORY_FRAMES = 4
 
 
-def latest_checkpoint(*, require_fusion=False):
+def latest_checkpoint(*, require_fusion=False, require_grip=False):
     checkpoints = OUTPUT_DIR.glob(f"*/{MODEL_NAME}.pt")
     return max((path for path in checkpoints if path.is_file()
-                and (not require_fusion or path.with_name(BUNDLE_NAME).is_file())), default=None)
+                and (not require_fusion or path.with_name(BUNDLE_NAME).is_file())
+                and (not require_grip or path.with_name(HAND_MODEL_FILENAME).is_file())), default=None)
 
 
 class WritingPredictor:
@@ -47,20 +51,30 @@ class WritingPredictor:
         self.transform = build_image_transform(checkpoint["image_size"])
         self.head = checkpoint["head"]
         self.threshold = checkpoint["threshold"]
+        self.rgb_mean = torch.tensor([.485, .456, .406], device=self.device)
+        self.rgb_std = torch.tensor([.229, .224, .225], device=self.device)
 
     def predict(self, frame):
         return self.predict_many([frame])[0]
 
     @torch.inference_mode()
+    def embeddings(self, frames, image_size=None):
+        if image_size is None:
+            images = torch.stack([
+                self.transform(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+                for frame in frames
+            ])
+        else:
+            size = (image_size, image_size)
+            bgr = np.stack([frame if frame.shape[:2] == size else cv2.resize(frame, size)
+                            for frame in frames])
+            rgb = torch.from_numpy(np.ascontiguousarray(bgr[:, :, :, ::-1]))
+            rgb = rgb.to(self.device, torch.float32).div_(255)
+            images = rgb.sub_(self.rgb_mean).div_(self.rgb_std).permute(0, 3, 1, 2)
+        return extract_embeddings(self.model, (images,), self.device)
+
     def scores(self, frames):
-        if not frames:
-            return []
-        images = torch.stack([
-            self.transform(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
-            for frame in frames
-        ])
-        features = extract_embeddings(self.model, (images,), self.device)
-        return score_writing(features, self.head).tolist()
+        return score_writing(self.embeddings(frames), self.head).tolist() if frames else []
 
     def predict_many(self, frames):
         return [int(score >= self.threshold) for score in self.scores(frames)]
@@ -97,72 +111,82 @@ def draw_labels(frame, boxes, labels):
     return display
 
 
-def sampled_window(history):
-    """처리가 밀려도 카메라의 최근 0.8초에서 여러 시점의 프레임을 고른다."""
-    if len(history) <= MAX_HISTORY_FRAMES:
-        return tuple(history)
-    last = len(history) - 1
-    return tuple(history[round(i * last / (MAX_HISTORY_FRAMES - 1))] for i in range(MAX_HISTORY_FRAMES))
-
-
 class WebcamWritingPredictor:
     def __init__(self, checkpoint):
-        self.body_fusion, self.whole_fusion, self.decision = load_bundle(checkpoint)
+        self.grip = GripModel.load(checkpoint.parent)
         self.image = WritingPredictor(checkpoint)
-        self.body = BodyPose(pose_filename=POSE_FILES[0])
-        self.whole = BodyPose(pose_filename=POSE_FILES[1])
+        if self.grip.image_size is not None:
+            self.image.model.to(memory_format=torch.channels_last)
+        self.pose = BodyPose(pose_filename=POSE_FILES[1])
+        self.tracker = PeopleTracker()
+        self.grip_history = GripHistory(self.grip.threshold)
+
+    def predict_frame(self, frame, timestamp=None):
+        timestamp = monotonic() if timestamp is None else timestamp
+        boxes = self.pose.boxes(frame)
+        ids = self.tracker.track_boxes(boxes, timestamp)
+        if not len(boxes):
+            self.grip_history.update([], [], [], timestamp)
+            return boxes, []
+        people, confidences = self.pose.joints(frame, boxes)
+        positions = [[None, None] for _ in boxes]
+        grip_scores = [[None, None] for _ in boxes]
+        crops, geometry, targets = [], [], []
+        for person, (points, confidence, box) in enumerate(zip(people, confidences, boxes)):
+            for side, start in enumerate(HAND_STARTS):
+                hand = points[start:start+HAND_POINTS]
+                scores = confidence[start:start+HAND_POINTS]
+                visible = (scores >= KEYPOINT_CONFIDENCE) & np.isfinite(hand).all(axis=1)
+                if visible.sum() < 5:
+                    continue
+                positions[person][side] = writing_position(points, confidence, hand, side, box, visible)
+                if not positions[person][side]:
+                    continue
+                features = grip_features(hand, scores) if self.grip.use_geometry else ()
+                if features is None:
+                    continue
+                crop = hand_crop(frame, hand, scores)
+                if crop is None:
+                    continue
+                targets.append((person, side))
+                crops.append(crop)
+                geometry.append(features)
+        if crops:
+            count = len(crops)
+            inputs = crops + [cv2.flip(crop, 1) for crop in crops] if self.grip.average_flip else crops
+            embeddings = self.image.embeddings(inputs, image_size=self.grip.image_size).numpy()
+            if self.grip.average_flip:
+                embeddings = (embeddings[:count] + embeddings[count:]) / 2
+            for (person, side), score in zip(targets, self.grip.score(embeddings, np.stack(geometry))):
+                grip_scores[person][side] = score
+        labels = self.grip_history.update(ids, grip_scores, positions, timestamp)
+        return boxes, labels
 
     def predict_window(self, window):
-        tracker = PeopleTracker()
-        motion = WritingFeatures()
-        for timestamp, frame in window:
-            boxes = self.body.boxes(frame)
-            ids = tracker.track_boxes(boxes, timestamp)
-            if len(boxes):
-                whole_points, whole_scores = self.whole.joints(frame, boxes)
-                movement = motion.update([(ident, None) for ident in ids], whole_points, whole_scores, timestamp)
-            else:
-                motion.update([], [], [], timestamp)
-
-        if not len(boxes):
-            return frame
-        image_scores = self.image.scores(person_crops(frame, boxes))
-        body_points, body_scores = self.body.joints(frame, boxes)
-        labels = []
-        for visual, body_points_i, body_scores_i, whole_points_i, whole_scores_i, movement_i in zip(
-            image_scores, body_points, body_scores, whole_points, whole_scores, movement,
-        ):
-            votes = (
-                int(visual >= self.image.threshold),
-                self.body_fusion.predict(visual, body_points_i, body_scores_i)[0],
-                self.whole_fusion.predict(visual, whole_points_i, whole_scores_i)[0],
-            )
-            labels.append(self.decision.predict(None if movement_i is None else movement_i[0], votes))
+        timestamp, frame = window[-1]
+        boxes, labels = self.predict_frame(frame, timestamp)
         return draw_labels(frame, boxes.round().astype(int), labels)
 
 
 def run_webcam(predictor, camera_index):
-    history = deque()
-    last_submission = float("-inf")
+    overlay = LiveLabels()
     window_opened = False
-    display = future = None
+    future = None
+    submitted = None
     try:
         with ThreadPoolExecutor(max_workers=1) as worker, RecordingCamera(camera_index) as camera:
             while True:
                 frame, timestamp = camera.read()
-                while history and timestamp - history[0][0] > WINDOW_SEC:
-                    history.popleft()
-                if not history or timestamp - history[-1][0] >= CAMERA_SAMPLE_INTERVAL:
-                    history.append((timestamp, frame))
-
                 if future is not None and future.done():
-                    display = future.result()
+                    boxes, labels = future.result()
+                    overlay.reset(submitted[0], boxes, labels, submitted[1])
                     future = None
-                if future is None and len(history) >= 3 and history[-1][0] > last_submission:
-                    last_submission = history[-1][0]
-                    future = worker.submit(predictor.predict_window, sampled_window(history))
+                if future is None:
+                    submitted = frame, timestamp
+                    future = worker.submit(predictor.predict_frame, frame, timestamp)
 
-                cv2.imshow(WINDOW, frame if display is None else display)
+                boxes, labels = overlay.position(frame, timestamp)
+                cv2.imshow(WINDOW, draw_labels(frame, boxes, labels) if boxes else frame)
                 window_opened = True
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
@@ -171,22 +195,21 @@ def run_webcam(predictor, camera_index):
         if window_opened:
             cv2.destroyAllWindows()
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0, help="카메라 번호 (기본 0)")
-    parser.add_argument("--model", type=Path, help="EfficientNet-B0 체크포인트 (기본: 가장 최근의 결합 모델이 있는 체크포인트)")
+    parser.add_argument("--model", type=Path, help="EfficientNet-B0 체크포인트 (기본: 가장 최근의 손 판정 모델이 있는 체크포인트)")
     args = parser.parse_args()
 
-    checkpoint_path = args.model if args.model is not None else latest_checkpoint(require_fusion=True)
+    checkpoint_path = args.model if args.model is not None else latest_checkpoint(require_grip=True)
     if checkpoint_path is None or not checkpoint_path.is_file():
         location = checkpoint_path if checkpoint_path is not None else OUTPUT_DIR
-        parser.error(f"학습된 EfficientNet-B0 또는 짝을 이루는 결합 모델을 찾을 수 없습니다: {location}")
+        parser.error(f"학습된 EfficientNet-B0 또는 짝을 이루는 손 판정 모델을 찾을 수 없습니다: {location}")
 
     try:
         cv2.setNumThreads(1)
         predictor = WebcamWritingPredictor(checkpoint_path)
-        print(f"모델: {checkpoint_path.resolve()} | 필기 판정 기준: {DECISION_THRESHOLD}")
+        print(f"모델: {checkpoint_path.resolve()} | 쥐기 판정 기준: {predictor.grip.threshold:.2f}")
         print("웹캠 창에서 Q 또는 Esc를 누르면 종료합니다.")
         run_webcam(predictor, args.camera)
     except KeyboardInterrupt:

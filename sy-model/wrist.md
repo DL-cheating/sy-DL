@@ -150,7 +150,7 @@ cd "$env:USERPROFILE\Desktop\sy-DL"
 
 ## EfficientNet-B0 결합 웹캠 테스트
 
-`webcam/test_writing_efficientnet.py`는 최대 6명을 검출하고 EfficientNet-B0, RTMPose-m, RTMW-m과 최근 손목 움직임을 결합한다. 결합 점수 기준은 `0.35`이고, 화면의 사람 박스에 `1` 또는 `0`을 표시한다.
+`webcam/test_writing_efficientnet.py`는 최대 6명을 검출한다. RTMW-m으로 손 위치를 찾고 EfficientNet-B0로 손 주변 이미지를 판정한다. 쓰기 위치에 있는 손이 쥐는 모양으로 판정되면 사람 박스에 `1`을 표시한다. 미리보기는 최신 카메라 프레임을 표시하고, 사람 박스는 새 판정이 나올 때까지 추적한다.
 
 프로젝트 루트에서 실행한다. 새 환경에서는 위의 OpenCV, ONNX Runtime, SciPy 설치에 더해 PyTorch, TorchVision, Pillow, scikit-learn을 설치한다.
 
@@ -162,4 +162,14 @@ cd "$env:USERPROFILE\Desktop\sy-DL"
 
 웹캠을 열면 `webcam/outputs/`에 원본 영상을 녹화한다. `Q`, `Esc` 또는 창 닫기로 종료하면 MP4로 저장된다. 다른 카메라는 `--camera 1`로 지정한다.
 
-기본 실행은 `sy-model/models/writing_images/`에서 `efficientnet_b0.pt`와 `writing_live_fusion.npz`가 함께 있는 최신 모델을 선택한다. 관절 모델은 [OpenMMLab RTMPose-m](https://github.com/open-mmlab/mmpose/blob/main/configs/body_2d_keypoint/rtmpose/coco/rtmpose_coco.yml)과 [OpenMMLab RTMW-m](https://github.com/open-mmlab/mmpose/blob/main/configs/wholebody_2d_keypoint/rtmpose/cocktail14/rtmw_cocktail14.md)을 사용한다. [Apache 2.0 라이선스](models/wrist/LICENSE-Apache-2.0.txt).
+기본 실행은 `sy-model/models/writing_images/`에서 `efficientnet_b0.pt`와 `writing_grip.npz`가 함께 있는 최신 폴더를 선택한다. 같은 폴더에 재학습 가중치 `writing_grip_dataset.npz`가 있으면 그 가중치를 우선 사용한다. 손 관절에는 [OpenMMLab RTMW-m](https://github.com/open-mmlab/mmpose/blob/main/configs/wholebody_2d_keypoint/rtmpose/cocktail14/rtmw_cocktail14.md)을 사용한다. [Apache 2.0 라이선스](models/wrist/LICENSE-Apache-2.0.txt).
+
+### 손 학습 이미지 추출
+
+프로젝트 루트에서 아래 명령을 실행하면 `webcam/outputs/`의 최신 완료 MP4를 검사한다. 보이는 양손을 각각 `sy-model/sy-data/images/hand_crops/<영상 이름>/images/`에 저장한다. `manifest.csv`에 이미지 이름, 프레임, 시간, 사람 번호, 손 방향과 정답을 기록할 수 있다. 빈 `label` 값은 미검토 이미지다. 재학습을 위해 라벨을 채운 목록에서는 `label_source`로 직접 확인한 라벨과 자동 추정 라벨을 구분한다.
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 .\webcam\capture_hand_crops.py
+```
+
+웹캠에서 쥐기 판정이 잠깐 불확실하면 같은 손의 직전 판정을 최대 0.4초 유지한다. 빈손 판정이 0.15초 이상 이어지거나 손이 쓰기 위치를 벗어나면 0으로 표시한다.
