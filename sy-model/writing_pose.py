@@ -57,13 +57,13 @@ class WritingPose:
         feature = arm_features(joints, scores)
         return None if feature is None else int(self.score(feature) >= 0)
 
-    def predict_arms(self, joints, scores):
-        """왼팔과 오른팔을 각각 관찰하고 필기 자세 후보를 반환한다."""
-        predictions = []
+    def score_arms(self, joints, scores):
+        """왼팔과 오른팔의 판정 경계까지의 점수를 따로 반환한다."""
+        margins = []
         for side, fields in enumerate(ARM_FIELDS):
             feature = arm_features(joints, scores, side)
             if feature is None:
-                predictions.append(None)
+                margins.append(None)
                 continue
             normalized = (feature - self.center[fields]) / self.scale[fields]
             distances = ((self.support[:, fields] - normalized) ** 2).sum(axis=1)
@@ -71,8 +71,11 @@ class WritingPose:
             # 반대 팔의 실시간 위치 대신 학습 모델에 저장된 반대 팔 자세를 대입한다.
             # 여러 학습 자세에서도 일관되게 맞는지 확인한다.
             scores_with_partners = self.arm_kernels[1 - side] @ arm_weights
-            predictions.append(int(np.quantile(scores_with_partners, 0.875) >= self.offset))
-        return tuple(predictions)
+            margins.append(float(np.quantile(scores_with_partners, 0.875) - self.offset))
+        return tuple(margins)
+
+    def predict_arms(self, joints, scores):
+        return tuple(None if margin is None else int(margin >= 0) for margin in self.score_arms(joints, scores))
 
     @classmethod
     def load(cls):

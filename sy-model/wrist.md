@@ -147,3 +147,19 @@ cd "$env:USERPROFILE\Desktop\sy-DL"
 ## 가중치 출처
 
 두 가중치는 OpenMMLab의 ONNX 배포본에서 각각 `end2end.onnx`를 꺼내 위 파일명으로 저장한 것이다. 사람을 먼저 검출한 뒤 최대 여섯 사람의 영역을 한 번에 RTMPose-s에 입력한다. [RTMPose 공식 프로젝트](https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose) · [RTMPose-s Body7 ONNX 배포본](https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip) · [YOLOX-tiny HumanArt ONNX 배포본](https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip)
+
+## EfficientNet-B0 결합 웹캠 테스트
+
+`webcam/test_writing_efficientnet.py`는 최대 6명을 검출하고 EfficientNet-B0, RTMPose-m, RTMW-m과 최근 손목 움직임을 결합한다. 결합 점수 기준은 `0.35`이고, 화면의 사람 박스에 `1` 또는 `0`을 표시한다.
+
+프로젝트 루트에서 실행한다. 새 환경에서는 위의 OpenCV, ONNX Runtime, SciPy 설치에 더해 PyTorch, TorchVision, Pillow, scikit-learn을 설치한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python.exe -m pip install Pillow scikit-learn
+.\.venv\Scripts\python.exe -X utf8 .\webcam\test_writing_efficientnet.py
+```
+
+웹캠을 열면 `webcam/outputs/`에 원본 영상을 녹화한다. `Q`, `Esc` 또는 창 닫기로 종료하면 MP4로 저장된다. 다른 카메라는 `--camera 1`로 지정한다.
+
+기본 실행은 `sy-model/models/writing_images/`에서 `efficientnet_b0.pt`와 `writing_live_fusion.npz`가 함께 있는 최신 모델을 선택한다. 관절 모델은 [OpenMMLab RTMPose-m](https://github.com/open-mmlab/mmpose/blob/main/configs/body_2d_keypoint/rtmpose/coco/rtmpose_coco.yml)과 [OpenMMLab RTMW-m](https://github.com/open-mmlab/mmpose/blob/main/configs/wholebody_2d_keypoint/rtmpose/cocktail14/rtmw_cocktail14.md)을 사용한다. [Apache 2.0 라이선스](models/wrist/LICENSE-Apache-2.0.txt).

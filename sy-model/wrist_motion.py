@@ -30,18 +30,11 @@ def open_pose_session(path):
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
-class BodyPose:
-    def __init__(self, models_dir=MODELS, *, pose_filename="rtmpose-s.onnx"):
-        self.detector = open_pose_session(models_dir / "yolox-tiny-person.onnx")
-        self.pose = open_pose_session(models_dir / pose_filename)
-        _, _, self.pose_height, self.pose_width = self.pose.get_inputs()[0].shape
+class PersonDetector:
+    """YOLOX로 화면에서 사람을 최대 6명까지 찾는다."""
 
-    def infer(self, frame):
-        boxes = self.boxes(frame)
-        if not len(boxes):
-            return boxes, np.empty((0, 17, 2)), np.empty((0, 17))
-        points, scores = self.joints(frame, boxes)
-        return boxes, points, scores
+    def __init__(self, models_dir=MODELS):
+        self.detector = open_pose_session(models_dir / "yolox-tiny-person.onnx")
 
     def boxes(self, frame):
         height, width = frame.shape[:2]
@@ -58,6 +51,20 @@ class BodyPose:
         boxes = boxes[(sizes > 1).all(axis=1)]
         area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
         return boxes[np.argsort(-area, kind="stable")[:MAX_PEOPLE]]
+
+
+class BodyPose(PersonDetector):
+    def __init__(self, models_dir=MODELS, *, pose_filename="rtmpose-s.onnx"):
+        super().__init__(models_dir)
+        self.pose = open_pose_session(models_dir / pose_filename)
+        _, _, self.pose_height, self.pose_width = self.pose.get_inputs()[0].shape
+
+    def infer(self, frame):
+        boxes = self.boxes(frame)
+        if not len(boxes):
+            return boxes, np.empty((0, 17, 2)), np.empty((0, 17))
+        points, scores = self.joints(frame, boxes)
+        return boxes, points, scores
 
     def joints(self, frame, boxes):
         """각 사람을 모델 입력 크기로 잘라 추론한 뒤 원본 좌표로 복원한다."""
@@ -162,8 +169,8 @@ class PeopleTracker:
         self.movement = movement
         self.min_pixels = min_pixels
 
-    def update(self, boxes, points, scores, now, *, pose_states=None):
-        """pose_states가 있으면 각 팔의 필기 자세와 그 팔의 이동 기록을 함께 평가한다."""
+    def track_boxes(self, boxes, now):
+        """사람 박스와 추적 번호를 대응시킨다."""
         self.tracks = {i: t for i, t in self.tracks.items() if now - t.last_seen < TRACK_TIMEOUT_SEC}
         ids = list(self.tracks)
         matches = {}
@@ -190,6 +197,15 @@ class PeopleTracker:
                 ident = matches[j]
             track = self.tracks[ident]
             track.box, track.last_seen = box, now
+            result.append(ident)
+        return result
+
+    def update(self, boxes, points, scores, now, *, pose_states=None):
+        """pose_states가 있으면 각 팔의 필기 자세와 그 팔의 이동 기록을 함께 평가한다."""
+        ids = self.track_boxes(boxes, now)
+        result = []
+        for j, ident in enumerate(ids):
+            track = self.tracks[ident]
             arm_states = (1, 1) if pose_states is None else pose_states[j]
             state = track.observe(now, points[j], scores[j], self.movement, self.min_pixels,
                                   arm_states=arm_states)
