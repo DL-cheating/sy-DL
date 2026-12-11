@@ -20,20 +20,28 @@ DEFAULT_MOVEMENT = 0.025  # 어깨너비에 대한 이동 거리 비율
 DEFAULT_MIN_PIXELS = 1.5
 
 
-class BodyPose:
-    def __init__(self, models_dir=MODELS):
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 4
-        options.inter_op_num_threads = 1
-        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        def load(name):
-            path = models_dir / name
-            if not path.is_file():
-                raise FileNotFoundError(f"모델 파일을 확인하세요: {path}")
-            return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+def open_pose_session(path):
+    if not path.is_file():
+        raise FileNotFoundError(f"모델 파일을 확인하세요: {path}")
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 4
+    options.inter_op_num_threads = 1
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
-        self.detector = load("yolox-tiny-person.onnx")
-        self.pose = load("rtmpose-s.onnx")
+
+class BodyPose:
+    def __init__(self, models_dir=MODELS, *, pose_filename="rtmpose-s.onnx"):
+        self.detector = open_pose_session(models_dir / "yolox-tiny-person.onnx")
+        self.pose = open_pose_session(models_dir / pose_filename)
+        _, _, self.pose_height, self.pose_width = self.pose.get_inputs()[0].shape
+
+    def infer(self, frame):
+        boxes = self.boxes(frame)
+        if not len(boxes):
+            return boxes, np.empty((0, 17, 2)), np.empty((0, 17))
+        points, scores = self.joints(frame, boxes)
+        return boxes, points, scores
 
     def boxes(self, frame):
         height, width = frame.shape[:2]
@@ -52,16 +60,17 @@ class BodyPose:
         return boxes[np.argsort(-area, kind="stable")[:MAX_PEOPLE]]
 
     def joints(self, frame, boxes):
-        """각 사람을 192×256으로 잘라 한 번에 추론한 뒤 원본 좌표로 복원한다."""
+        """각 사람을 모델 입력 크기로 잘라 추론한 뒤 원본 좌표로 복원한다."""
+        pose_w, pose_h = self.pose_width, self.pose_height
         centers = (boxes[:, :2] + boxes[:, 2:]) / 2
         sizes = boxes[:, 2:] - boxes[:, :2]
-        crop_widths = 1.25 * np.maximum(sizes[:, 0], sizes[:, 1] * 192 / 256)
-        scales = 192 / crop_widths
-        offsets = np.array([96, 128]) - centers * scales[:, None]
+        crop_widths = 1.25 * np.maximum(sizes[:, 0], sizes[:, 1] * pose_w / pose_h)
+        scales = pose_w / crop_widths
+        offsets = np.array([pose_w / 2, pose_h / 2]) - centers * scales[:, None]
         crops = []
         for scale, (dx, dy) in zip(scales, offsets):
             affine = np.array([[scale, 0, dx], [0, scale, dy]], np.float32)
-            crops.append(cv2.warpAffine(frame, affine, (192, 256)))
+            crops.append(cv2.warpAffine(frame, affine, (pose_w, pose_h)))
         blob = cv2.dnn.blobFromImages(crops, mean=(123.675, 116.28, 103.53), swapRB=True)
         blob /= np.array([58.395, 57.12, 57.375], np.float32)[None, :, None, None]
         xs, ys = self.pose.run(["simcc_x", "simcc_y"], {"input": blob})
