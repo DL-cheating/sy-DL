@@ -12,7 +12,7 @@ import cv2
 WEBCAM_DIR = Path(__file__).resolve().parent
 MODEL_DIR = WEBCAM_DIR.parent / "sy-model"
 sys.path.insert(0, str(MODEL_DIR))
-from test_glasses import GlassesPredictor
+from group_faces import GroupGlassesPredictor
 
 
 WINDOW = "Glasses webcam test"
@@ -81,7 +81,7 @@ def save_frame(frame, label):
 
 
 def run(camera_index):
-    predictor = GlassesPredictor(MODEL_DIR / "models")
+    predictor = GroupGlassesPredictor(MODEL_DIR / "models")
     camera = cv2.VideoCapture(camera_index)
     try:
         if not camera.isOpened():

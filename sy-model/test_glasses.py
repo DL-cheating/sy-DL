@@ -3,6 +3,7 @@
 import argparse
 import csv
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -21,6 +22,30 @@ FIELDS = (
 )
 
 
+def normalize_glasses_features(features):
+    embedding = features[..., :-1]
+    norm = np.linalg.norm(embedding, axis=-1, keepdims=True)
+    return embedding / np.maximum(norm, 1e-8)
+
+
+@dataclass(frozen=True)
+class EyeCoverCorrection:
+    centers: np.ndarray
+    radius: float
+    strengths: np.ndarray
+
+    def similarities(self, features, base_scores):
+        embedding = normalize_glasses_features(features)
+        distances = np.maximum(2 - 2 * (embedding @ self.centers.T), 0)
+        nearby = np.square(np.maximum(1 - distances / self.radius**2, 0))
+        # 안경 단서가 강할수록 눈 가림 사례의 영향을 줄인다.
+        correction_scale = 1 - 0.8 * np.asarray(base_scores)
+        return nearby * correction_scale[..., None]
+
+    def penalty(self, features, base_score):
+        return float(self.similarities(features, base_score) @ self.strengths)
+
+
 class GlassesPredictor:
     def __init__(self, models_dir, use_head=True):
         # 버퍼로 열면 Windows의 한글 경로에서도 모델을 읽을 수 있다.
@@ -36,30 +61,47 @@ class GlassesPredictor:
         self.params.scalefactor = (1 / 255,) * 4
         self.params.paddingmode = cv2.dnn.DNN_PMODE_LETTERBOX
         self.head = None
+        self.eye_cover = None
         if use_head and (models_dir / HEAD_FILE).is_file():
             with np.load(models_dir / HEAD_FILE, allow_pickle=False) as model:
                 self.head = (model["weights"], float(model["bias"]))
+                if "eye_cover_centers" in model:
+                    self.eye_cover = EyeCoverCorrection(
+                        model["eye_cover_centers"], float(model["eye_cover_radius"]),
+                        model["eye_cover_strengths"],
+                    )
 
-    def detect_faces(self, image, max_side=960, retry=True):
-        """원본 영상 좌표계에서 유효한 얼굴 영역 (left, top, right, bottom)을 반환한다."""
+    def face_detections(self, image, max_side=960, *, upscale=False):
+        """원본 좌표계의 얼굴 영역과 YuNet 검출 점수를 반환한다."""
         height, width = image.shape[:2]
-        # 고해상도 사진은 얼굴 검출만 축소본에서 수행하고 분류에는 원본을 쓴다.
-        scale = min(1.0, max_side / max(width, height))
+        scale = max_side / max(width, height)
+        if not upscale:
+            scale = min(1.0, scale)
         size = (max(1, round(width * scale)), max(1, round(height * scale)))
-        preview = cv2.resize(image, size, interpolation=cv2.INTER_AREA) if scale < 1 else image
+        if size == (width, height):
+            preview = image
+        else:
+            method = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+            preview = cv2.resize(image, size, interpolation=method)
         self.detector.setInputSize(size)
         _, faces = self.detector.detect(preview)
-        boxes = []
+        detections = []
         if faces is not None:
-            for x, y, w, h in faces[:, :4]:
+            for face in faces:
+                x, y, w, h = face[:4]
                 left = max(0, round(x * width / size[0]))
                 top = max(0, round(y * height / size[1]))
                 right = min(width, round((x + w) * width / size[0]))
                 bottom = min(height, round((y + h) * height / size[1]))
                 if left < right and top < bottom:
-                    boxes.append((left, top, right, bottom))
+                    detections.append(((left, top, right, bottom), float(face[-1])))
+        return detections
+
+    def detect_faces(self, image, max_side=960, retry=True):
+        """원본 영상 좌표계의 유효한 얼굴 영역을 반환한다."""
+        boxes = [box for box, _ in self.face_detections(image, max_side)]
         # 화면을 거의 채운 얼굴은 더 작은 입력에서 YuNet이 검출하기도 한다.
-        if not boxes and retry and max(size) > 320:
+        if not boxes and retry and min(max(image.shape[:2]), max_side) > 320:
             return self.detect_faces(image, max_side=320, retry=False)
         return boxes
 
@@ -78,8 +120,10 @@ class GlassesPredictor:
         features, score = self.face_features(face)
         if self.head is not None:
             weights, bias = self.head
-            logit = np.clip(features @ weights + bias, -60, 60)
-            score = float(1 / (1 + np.exp(-logit)))
+            logit = features @ weights + bias
+            if self.eye_cover is not None and logit >= 0:
+                logit -= self.eye_cover.penalty(features, score)
+            score = float(1 / (1 + np.exp(-np.clip(logit, -60, 60))))
         return int(score >= 0.5), score
 
     def predict(self, image):
