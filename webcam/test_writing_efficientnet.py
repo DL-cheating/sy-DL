@@ -19,6 +19,7 @@ sys.path.insert(0, str(MODEL_DIR))
 
 from train_writing_images import OUTPUT_DIR, build_backbone, build_image_transform, extract_embeddings, score_writing
 from wrist_motion import BodyPose, PeopleTracker
+from writing_contact import WritingContactModel, contact_features
 from writing_hands import (
     GripHistory, GripModel, HAND_MODEL_FILENAME, HAND_POINTS, HAND_STARTS, KEYPOINT_CONFIDENCE,
     grip_features, hand_crop, writing_position,
@@ -114,12 +115,16 @@ def draw_labels(frame, boxes, labels):
 class WebcamWritingPredictor:
     def __init__(self, checkpoint):
         self.grip = GripModel.load(checkpoint.parent)
+        self.contact = WritingContactModel.load(checkpoint.parent)
         self.image = WritingPredictor(checkpoint)
-        if self.grip.image_size is not None:
+        if self.contact is not None or self.grip.image_size is not None:
             self.image.model.to(memory_format=torch.channels_last)
         self.pose = BodyPose(pose_filename=POSE_FILES[1])
         self.tracker = PeopleTracker()
-        self.grip_history = GripHistory(self.grip.threshold)
+        if self.contact is None:
+            self.grip_history = GripHistory(self.grip.threshold)
+        else:
+            self.grip_history = GripHistory(self.contact.threshold, grace_sec=0)
 
     def predict_frame(self, frame, timestamp=None):
         timestamp = monotonic() if timestamp is None else timestamp
@@ -139,25 +144,36 @@ class WebcamWritingPredictor:
                 visible = (scores >= KEYPOINT_CONFIDENCE) & np.isfinite(hand).all(axis=1)
                 if visible.sum() < 5:
                     continue
-                positions[person][side] = writing_position(points, confidence, hand, side, box, visible)
-                if not positions[person][side]:
-                    continue
-                features = grip_features(hand, scores) if self.grip.use_geometry else ()
+                if self.contact is None:
+                    positions[person][side] = writing_position(points, confidence, hand, side, box, visible)
+                    if not positions[person][side]:
+                        continue
+                    features = grip_features(hand, scores) if self.grip.use_geometry else ()
+                else:
+                    features = contact_features(points, confidence, hand, scores, side, box, visible)
+                    positions[person][side] = features is not None
                 if features is None:
                     continue
                 crop = hand_crop(frame, hand, scores)
                 if crop is None:
                     continue
+                if self.contact is not None and side == 0:
+                    crop = cv2.flip(crop, 1)
                 targets.append((person, side))
                 crops.append(crop)
                 geometry.append(features)
         if crops:
-            count = len(crops)
-            inputs = crops + [cv2.flip(crop, 1) for crop in crops] if self.grip.average_flip else crops
-            embeddings = self.image.embeddings(inputs, image_size=self.grip.image_size).numpy()
-            if self.grip.average_flip:
-                embeddings = (embeddings[:count] + embeddings[count:]) / 2
-            for (person, side), score in zip(targets, self.grip.score(embeddings, np.stack(geometry))):
+            if self.contact is not None:
+                embeddings = self.image.embeddings(crops, image_size=116).numpy()
+                hand_scores = self.contact.score(embeddings, np.stack(geometry))
+            else:
+                count = len(crops)
+                inputs = crops + [cv2.flip(crop, 1) for crop in crops] if self.grip.average_flip else crops
+                embeddings = self.image.embeddings(inputs, image_size=self.grip.image_size).numpy()
+                if self.grip.average_flip:
+                    embeddings = (embeddings[:count] + embeddings[count:]) / 2
+                hand_scores = self.grip.score(embeddings, np.stack(geometry))
+            for (person, side), score in zip(targets, hand_scores):
                 grip_scores[person][side] = score
         labels = self.grip_history.update(ids, grip_scores, positions, timestamp)
         return boxes, labels
@@ -209,7 +225,8 @@ def main():
     try:
         cv2.setNumThreads(1)
         predictor = WebcamWritingPredictor(checkpoint_path)
-        print(f"모델: {checkpoint_path.resolve()} | 쥐기 판정 기준: {predictor.grip.threshold:.2f}")
+        decision = predictor.contact if predictor.contact is not None else predictor.grip
+        print(f"모델: {checkpoint_path.resolve()} | 필기 판정 기준: {decision.threshold:.2f}")
         print("웹캠 창에서 Q 또는 Esc를 누르면 종료합니다.")
         run_webcam(predictor, args.camera)
     except KeyboardInterrupt:

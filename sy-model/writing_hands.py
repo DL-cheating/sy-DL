@@ -80,8 +80,9 @@ def classify_writing(grip_scores, positions, threshold):
 class GripHistory:
     """각 사람의 양손을 따로 보고, 짧게 불확실한 판정만 유지한다."""
 
-    def __init__(self, threshold):
+    def __init__(self, threshold, *, grace_sec=GRIP_GRACE_SEC):
         self.threshold = threshold
+        self.grace_sec = grace_sec
         self.empty_threshold = max(0.0, threshold - 0.28)
         self.confirmed = {}
         self.empty_since = {}
@@ -96,7 +97,8 @@ class GripHistory:
                 key = ident, side
                 if in_position is False:
                     continue
-                recent = key in self.confirmed and timestamp - self.confirmed[key] <= GRIP_GRACE_SEC
+                recent = (self.grace_sec > 0 and key in self.confirmed
+                          and timestamp - self.confirmed[key] <= self.grace_sec)
                 is_empty = score is not None and score <= self.empty_threshold
                 if is_empty:
                     start = self.empty_since.get(key, timestamp)
