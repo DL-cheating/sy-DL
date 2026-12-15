@@ -16,7 +16,7 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 }
 
 Write-Host 'Installing webcam packages...'
-& $python -m pip install opencv-python==4.12.0.88 onnxruntime==1.32.0 scipy==1.18.1 Pillow
+& $python -m pip install opencv-python==4.12.0.88 onnxruntime==1.32.0 scipy==1.18.1 scikit-learn==1.10.0 Pillow
 if ($LASTEXITCODE -ne 0) {
     throw 'Webcam package installation failed.'
 }
