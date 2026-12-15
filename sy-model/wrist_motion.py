@@ -163,15 +163,17 @@ class PersonTrack:
 class PeopleTracker:
     """한 프레임 안에서 같은 ID를 두 검출에 주지 않는다. 미검출 중에는 동작 이력을 끊는다."""
 
-    def __init__(self, movement=DEFAULT_MOVEMENT, min_pixels=DEFAULT_MIN_PIXELS):
+    def __init__(self, movement=DEFAULT_MOVEMENT, min_pixels=DEFAULT_MIN_PIXELS, *,
+                 track_timeout=TRACK_TIMEOUT_SEC):
         self.tracks = {}
         self.next_id = 1
         self.movement = movement
         self.min_pixels = min_pixels
+        self.track_timeout = track_timeout
 
     def track_boxes(self, boxes, now):
         """사람 박스와 추적 번호를 대응시킨다."""
-        self.tracks = {i: t for i, t in self.tracks.items() if now - t.last_seen < TRACK_TIMEOUT_SEC}
+        self.tracks = {i: t for i, t in self.tracks.items() if now - t.last_seen < self.track_timeout}
         ids = list(self.tracks)
         matches = {}
         if ids and len(boxes):

@@ -5,10 +5,11 @@ import numpy as np
 
 
 class LiveLabels:
-    def __init__(self):
+    def __init__(self, *, max_age=1.5):
         self.tracks = []
         self.updated = 0.0
         self.previous = None
+        self.max_age = max_age
 
     @staticmethod
     def small_gray(frame):
@@ -36,7 +37,7 @@ class LiveLabels:
                 self.tracks.append((scaled, label, points))
 
     def position(self, frame, timestamp):
-        if not self.tracks or timestamp - self.updated > 1.5:
+        if not self.tracks or timestamp - self.updated > self.max_age:
             self.tracks = []
             return [], []
         gray = self.small_gray(frame)
